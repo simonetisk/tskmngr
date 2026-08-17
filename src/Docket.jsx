@@ -8,6 +8,7 @@ import {
   Play, Pause, Square, Tag, Layers, Clock, Pencil, BarChart3, CheckSquare,
   LogIn, LogOut, User, Cloud, HardDrive, TrendingUp, PieChart as PieChartIcon,
   CheckCircle2, RotateCcw, ArrowLeft, GripVertical, Hash, Search, Flag,
+  Bold, List, Heading2,
 } from "lucide-react";
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell,
@@ -67,6 +68,77 @@ function formatDateTimeYMD(ts) {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${formatDateYMD(ts)} ${hh}:${mm}`;
+}
+
+// ---- lightweight notes formatting: plain-text-with-markdown-ish-syntax, edited raw and
+// rendered nicely once a task is completed. Supports **bold**, "- " bullets, and "## " headings.
+function insertAroundSelection(el, value, onChange, before, after = before) {
+  if (!el) { onChange(value + before + after); return; }
+  const start = el.selectionStart, end = el.selectionEnd;
+  const selected = value.slice(start, end);
+  const newValue = value.slice(0, start) + before + selected + after + value.slice(end);
+  onChange(newValue);
+  requestAnimationFrame(() => {
+    el.focus();
+    const pos = start + before.length + selected.length + (selected ? after.length : 0);
+    el.setSelectionRange(pos, pos);
+  });
+}
+function insertLinePrefix(el, value, onChange, prefix) {
+  if (!el) { onChange(value + prefix); return; }
+  const start = el.selectionStart, end = el.selectionEnd;
+  const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+  if (start === end) {
+    const newValue = value.slice(0, lineStart) + prefix + value.slice(lineStart);
+    onChange(newValue);
+    requestAnimationFrame(() => { el.focus(); const p = start + prefix.length; el.setSelectionRange(p, p); });
+  } else {
+    const selectionText = value.slice(lineStart, end);
+    const prefixed = selectionText.split("\n").map((line) => prefix + line).join("\n");
+    const newValue = value.slice(0, lineStart) + prefixed + value.slice(end);
+    onChange(newValue);
+    requestAnimationFrame(() => { el.focus(); el.setSelectionRange(lineStart, lineStart + prefixed.length); });
+  }
+}
+function insertAtCursor(el, value, onChange, text) {
+  if (!el) { onChange(value + text); return; }
+  const start = el.selectionStart, end = el.selectionEnd;
+  const newValue = value.slice(0, start) + text + value.slice(end);
+  onChange(newValue);
+  requestAnimationFrame(() => { el.focus(); const p = start + text.length; el.setSelectionRange(p, p); });
+}
+function renderInlineNotesMarkdown(str) {
+  const parts = str.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, i) => (
+    part.startsWith("**") && part.endsWith("**") && part.length > 4
+      ? <strong key={i}>{part.slice(2, -2)}</strong>
+      : <React.Fragment key={i}>{part}</React.Fragment>
+  ));
+}
+function renderNotesMarkdown(text) {
+  if (!text) return null;
+  const lines = text.split("\n");
+  const elements = [];
+  let listBuffer = [];
+  const flushList = () => {
+    if (listBuffer.length) {
+      elements.push(<ul key={`ul-${elements.length}`} className="notes-md-list">{listBuffer.map((item, i) => <li key={i}>{renderInlineNotesMarkdown(item)}</li>)}</ul>);
+      listBuffer = [];
+    }
+  };
+  lines.forEach((line, idx) => {
+    if (line.startsWith("## ")) {
+      flushList();
+      elements.push(<p key={idx} className="notes-md-heading">{renderInlineNotesMarkdown(line.slice(3))}</p>);
+    } else if (line.startsWith("- ")) {
+      listBuffer.push(line.slice(2));
+    } else {
+      flushList();
+      elements.push(<p key={idx} className="notes-md-paragraph">{line.trim() === "" ? "\u00A0" : renderInlineNotesMarkdown(line)}</p>);
+    }
+  });
+  flushList();
+  return elements;
 }
 
 function formatDate(iso, lang) {
@@ -310,7 +382,7 @@ function buildCompletedTimelineData(tasks, categories, period, lang) {
   return { rows, seriesKeys };
 }
 
-function computeFocusGroups(tasks, vanishingIds) {
+function computeFocusGroups(tasks, vanishingIds, expandedIds) {
   const range = getPeriodRange("week");
   const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
   const overdue = [];
@@ -318,7 +390,8 @@ function computeFocusGroups(tasks, vanishingIds) {
   const noDeadlineHigh = [];
   tasks.forEach((t) => {
     const isVanishing = !!(vanishingIds && vanishingIds.has(t.id));
-    if (t.done && !isVanishing) return;
+    const isExpanded = !!(expandedIds && expandedIds.has(t.id));
+    if (t.done && !isVanishing && !isExpanded) return;
     if (t.deadline) {
       const d = new Date(t.deadline + "T00:00:00");
       if (d < todayStart) { overdue.push(t); return; }
@@ -379,7 +452,6 @@ function normalizeImportedPayload(raw) {
       timerState: "idle",
       timerStartedAt: null,
       checklist: Array.isArray(t.checklist) ? t.checklist.map((c) => ({ id: c.id || uid(), text: String(c.text || ""), done: !!c.done })) : [],
-      noteLog: Array.isArray(t.noteLog) ? t.noteLog.map((e) => ({ id: e.id || uid(), text: String(e.text || ""), createdAt: Number(e.createdAt) || Date.now() })) : [],
     };
   });
   return { tasks, categories };
@@ -422,9 +494,10 @@ const STRINGS = {
     fieldNotes: "Notes",
     notesPlaceholderNew: "Context, links, or anything worth remembering…",
     notesPlaceholderTask: "Jot down context, links, or anything worth remembering…",
-    noteLogTitle: "Notes log",
-    noteLogAddPlaceholder: "Add a dated note…",
-    addEntry: "Add entry",
+    boldLabel: "Bold",
+    bulletListLabel: "Bullet list",
+    headingLabel: "Heading",
+    insertDateTime: "Insert date/time",
     fieldChecklist: "Checklist",
     removeItem: "Remove item",
     checklistAddPlaceholder: "Add a checklist item…",
@@ -566,9 +639,10 @@ const STRINGS = {
     fieldNotes: "Anteckningar",
     notesPlaceholderNew: "Sammanhang, länkar eller annat värt att komma ihåg…",
     notesPlaceholderTask: "Skriv ner sammanhang, länkar eller annat värt att komma ihåg…",
-    noteLogTitle: "Anteckningslogg",
-    noteLogAddPlaceholder: "Lägg till en daterad anteckning…",
-    addEntry: "Lägg till post",
+    boldLabel: "Fet",
+    bulletListLabel: "Punktlista",
+    headingLabel: "Rubrik",
+    insertDateTime: "Infoga datum/tid",
     fieldChecklist: "Checklista",
     removeItem: "Ta bort objekt",
     checklistAddPlaceholder: "Lägg till en checklistepunkt…",
@@ -779,12 +853,13 @@ export default function Docket() {
 
   const [draftItemText, setDraftItemText] = useState({});
   const [draftTagText, setDraftTagText] = useState({});
-  const [draftNoteLogText, setDraftNoteLogText] = useState({});
 
   const [dataMessage, setDataMessage] = useState("");
   const [clearArmed, setClearArmed] = useState(false);
   const [clearChecked, setClearChecked] = useState(false);
   const fileInputRef = useRef(null);
+  const notesTextareaRefs = useRef({});
+  const newNotesTextareaRef = useRef(null);
 
   const [tick, setTick] = useState(0);
   const [manualOpenFor, setManualOpenFor] = useState(null);
@@ -824,7 +899,7 @@ export default function Docket() {
       if (taskRes && taskRes.value) {
         const parsed = JSON.parse(taskRes.value);
         setTasks(Array.isArray(parsed) ? parsed.map((t) => ({
-          category: null, sessions: [], timerState: "idle", timerStartedAt: null, notes: "", completedAt: null, tags: [], noteLog: [], ...t,
+          category: null, sessions: [], timerState: "idle", timerStartedAt: null, notes: "", completedAt: null, tags: [], ...t,
           timerState: t.timerState === "running" ? "paused" : (t.timerState || "idle"),
         })) : []);
       } else {
@@ -945,7 +1020,6 @@ const signOut = async () => {
       createdAt: Date.now(), completedAt: null, notes: newNotes.trim(), category: newCategory, tags: newTags,
       sessions: [], timerState: "idle", timerStartedAt: null,
       checklist: newChecklist.map((c) => ({ id: c.id, text: c.text, done: false })),
-      noteLog: [],
     };
     setTasks((prev) => [task, ...prev]);
     setNewTitle(""); setNewPriority("medium"); setNewDeadline(""); setNewCategory(null);
@@ -973,8 +1047,8 @@ const signOut = async () => {
     const task = tasks.find((t) => t.id === id);
     if (!task) return;
     const newDoneVal = !task.done;
-    const willBeHidden = (filterStatus === "active" && newDoneVal) || (filterStatus === "done" && !newDoneVal);
     const wasOpen = expanded.has(id);
+    const willBeHidden = (filterStatus === "active" && newDoneVal) || (filterStatus === "done" && !newDoneVal);
     setTasks((prev) => prev.map((t) => {
       if (t.id !== id) return t;
       if (newDoneVal && t.timerState === "running" && t.timerStartedAt) {
@@ -987,33 +1061,31 @@ const signOut = async () => {
       }
       return { ...t, done: newDoneVal, completedAt: newDoneVal ? Date.now() : null };
     }));
-    if (willBeHidden) {
-      // If the task is currently expanded, collapse it first and let that animation finish
-      // before sweeping it away — otherwise a large open card would visibly jump/fade mid-content-change.
-      if (wasOpen) setExpanded((prev) => { const n = new Set(prev); n.delete(id); return n; });
-      const collapseDelay = wasOpen ? 300 : 0;
-      setTimeout(() => {
-        setVanishingIds((prev) => new Set(prev).add(id));
-        setTimeout(() => setVanishingIds((prev) => { const n = new Set(prev); n.delete(id); return n; }), 380);
-      }, collapseDelay);
+    // An expanded task stays fully visible — even if this would normally filter it out — until
+    // the user manually collapses it (see toggleExpand, which handles the sweep-away at that point).
+    if (willBeHidden && !wasOpen) {
+      setVanishingIds((prev) => new Set(prev).add(id));
+      setTimeout(() => setVanishingIds((prev) => { const n = new Set(prev); n.delete(id); return n; }), 380);
     }
   };
   const deleteTask = (id) => setTasks((prev) => prev.filter((t) => t.id !== id));
   const toggleExpand = (id) => {
+    const isCurrentlyOpen = expanded.has(id);
+    if (isCurrentlyOpen) {
+      // Closing a task that no longer matches the active filter/view (e.g. it was completed while
+      // expanded under an Active-only filter) — sweep it away now instead of letting it vanish instantly.
+      const task = tasks.find((tk) => tk.id === id);
+      const wouldNowBeHidden = task && (activeView === "focus" ? !!task.done : !matchesFilters(task));
+      if (wouldNowBeHidden) {
+        setVanishingIds((prev) => new Set(prev).add(id));
+        setTimeout(() => setVanishingIds((prev) => { const n = new Set(prev); n.delete(id); return n; }), 380);
+      }
+    }
     setExpanded((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
     setEverOpened((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
   };
   const setDeadline = (id, value) => setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, deadline: value } : t)));
   const setNotes = (id, value) => setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, notes: value } : t)));
-
-  // ---- notes log (timestamped, append-only history) ---------------------
-  const submitNoteLogEntry = (taskId) => {
-    const text = (draftNoteLogText[taskId] || "").trim();
-    if (!text) return;
-    setTasks((prev) => prev.map((t) => t.id === taskId ? { ...t, noteLog: [...(t.noteLog || []), { id: uid(), text, createdAt: Date.now() }] } : t));
-    setDraftNoteLogText((prev) => ({ ...prev, [taskId]: "" }));
-  };
-  const deleteNoteLogEntry = (taskId, entryId) => setTasks((prev) => prev.map((t) => t.id === taskId ? { ...t, noteLog: (t.noteLog || []).filter((e) => e.id !== entryId) } : t));
 
   const addChecklistItem = (taskId) => {
     const text = (draftItemText[taskId] || "").trim();
@@ -1164,7 +1236,7 @@ const signOut = async () => {
     if (filterTags.size > 0 && !(t.tags || []).some((tag) => filterTags.has(tag))) return false;
     return true;
   };
-  let visible = searchedTasks.filter((t) => vanishingIds.has(t.id) || matchesFilters(t));
+  let visible = searchedTasks.filter((t) => vanishingIds.has(t.id) || expanded.has(t.id) || matchesFilters(t));
   visible = [...visible].sort((a, b) => {
     if (sortBy === "priority") return PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority] || b.createdAt - a.createdAt;
     if (sortBy === "deadline") {
@@ -1194,7 +1266,7 @@ const signOut = async () => {
     return allTagsSorted.filter((t) => t.includes(q) && !existing.includes(t)).slice(0, 6);
   };
 
-  const focusGroups = computeFocusGroups(searchedTasks, vanishingIds);
+  const focusGroups = computeFocusGroups(searchedTasks, vanishingIds, expanded);
   const focusViewHasOpen = [...focusGroups.overdue, ...focusGroups.thisWeek, ...focusGroups.noDeadlineHigh].some((t) => expanded.has(t.id));
 
   const reportRows = computeCategoryTotals(tasks, categories, reportPeriod, language);
@@ -1218,6 +1290,18 @@ const signOut = async () => {
   const tooltipLabelStyle = { color: chartTickColor, fontWeight: 600, marginBottom: 2 };
 
   // ---- task card renderer (shared by Tasks list and This Week groups) ----
+  const renderNotesToolbar = (getEl, value, onChange) => (
+    <div className="notes-toolbar">
+      <button type="button" className="notes-toolbar-btn" onClick={() => insertAroundSelection(getEl(), value, onChange, "**")} aria-label={t("boldLabel")} title={t("boldLabel")}><Bold size={14} /></button>
+      <button type="button" className="notes-toolbar-btn" onClick={() => insertLinePrefix(getEl(), value, onChange, "- ")} aria-label={t("bulletListLabel")} title={t("bulletListLabel")}><List size={14} /></button>
+      <button type="button" className="notes-toolbar-btn" onClick={() => insertLinePrefix(getEl(), value, onChange, "## ")} aria-label={t("headingLabel")} title={t("headingLabel")}><Heading2 size={14} /></button>
+      <span className="notes-toolbar-divider" />
+      <button type="button" className="notes-toolbar-btn notes-toolbar-btn-date" onClick={() => insertAtCursor(getEl(), value, onChange, formatDateTimeYMD(Date.now()))} aria-label={t("insertDateTime")} title={t("insertDateTime")}>
+        <Clock size={14} /> {t("insertDateTime")}
+      </button>
+    </div>
+  );
+
   const renderTaskCard = (task, listHasOpen) => {
     const p = PRIORITIES[task.priority];
     const isOpen = expanded.has(task.id);
@@ -1300,46 +1384,17 @@ const signOut = async () => {
                 <>
                   <p className="section-label"><StickyNote size={11} /> {t("fieldNotes")}</p>
                   {task.done ? (
-                    <div className="readonly-block">{task.notes}</div>
+                    <div className="readonly-block notes-md">{renderNotesMarkdown(task.notes)}</div>
                   ) : (
-                    <textarea
-                      className="notes-area"
-                      placeholder={t("notesPlaceholderTask")}
-                      value={task.notes || ""}
-                      onChange={(e) => setNotes(task.id, e.target.value)}
-                    />
-                  )}
-                </>
-              )}
-
-              {(!task.done || (task.noteLog && task.noteLog.length > 0)) && (
-                <>
-                  <p className="section-label"><StickyNote size={11} /> {t("noteLogTitle")}</p>
-                  {task.noteLog && task.noteLog.length > 0 && (
-                    <div className="note-log-list">
-                      {[...task.noteLog].sort((a, b) => b.createdAt - a.createdAt).map((entry) => (
-                        <div className="note-log-entry" key={entry.id}>
-                          <div className="note-log-entry-head">
-                            <span className="note-log-timestamp">{formatDateTimeYMD(entry.createdAt)}</span>
-                            {!task.done && (
-                              <button className="note-log-delete" onClick={() => deleteNoteLogEntry(task.id, entry.id)} aria-label={t("removeEntry")}><X size={12} /></button>
-                            )}
-                          </div>
-                          <p className="note-log-text">{entry.text}</p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {!task.done && (
-                    <div className="note-log-add">
+                    <div className="notes-editor">
+                      {renderNotesToolbar(() => notesTextareaRefs.current[task.id], task.notes || "", (v) => setNotes(task.id, v))}
                       <textarea
-                        className="note-log-add-input"
-                        placeholder={t("noteLogAddPlaceholder")}
-                        value={draftNoteLogText[task.id] || ""}
-                        onChange={(e) => setDraftNoteLogText((prev) => ({ ...prev, [task.id]: e.target.value }))}
-                        onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitNoteLogEntry(task.id); } }}
+                        ref={(el) => { if (el) notesTextareaRefs.current[task.id] = el; }}
+                        className="notes-area"
+                        placeholder={t("notesPlaceholderTask")}
+                        value={task.notes || ""}
+                        onChange={(e) => setNotes(task.id, e.target.value)}
                       />
-                      <button className="note-log-add-btn" onClick={() => submitNoteLogEntry(task.id)}><Plus size={14} /> {t("addEntry")}</button>
                     </div>
                   )}
                 </>
@@ -1829,24 +1884,24 @@ const signOut = async () => {
         .tag-suggestions button { font-size: 11px; padding: 3px 8px; border-radius: 14px; background: var(--card); border: 1px dashed var(--line-strong); color: var(--ink-soft); cursor: pointer; }
         .tag-suggestions button:hover { border-color: var(--accent); color: var(--ink); }
 
-        .notes-area { width: 100%; min-height: 64px; resize: vertical; font-family: 'Inter', sans-serif; font-size: 13px; padding: 9px 10px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--card); color: var(--ink); margin-bottom: 16px; line-height: 1.45; }
+        .notes-area { width: 100%; min-height: 140px; resize: vertical; font-family: 'Inter', sans-serif; font-size: 13px; padding: 9px 10px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--card); color: var(--ink); margin-bottom: 16px; line-height: 1.45; }
+        .notes-editor { margin-bottom: 16px; }
+        .notes-editor .notes-area { margin-bottom: 0; border-radius: 0 0 6px 6px; border-top: none; }
+        .notes-toolbar { display: flex; align-items: center; gap: 2px; padding: 5px 6px; background: var(--paper); border: 1px solid var(--line-strong); border-bottom: none; border-radius: 6px 6px 0 0; flex-wrap: wrap; }
+        .notes-toolbar-btn { display: flex; align-items: center; gap: 4px; background: none; border: none; color: var(--ink-soft); cursor: pointer; padding: 5px 7px; border-radius: 4px; font-size: 11.5px; white-space: nowrap; }
+        .notes-toolbar-btn:hover { background: var(--row-active-bg); color: var(--ink); }
+        .notes-toolbar-divider { width: 1px; height: 18px; background: var(--line-strong); margin: 0 4px; flex-shrink: 0; }
+        .notes-toolbar-btn-date { margin-left: auto; }
+
+        .notes-md-heading { font-weight: 600; font-size: 13.5px; margin: 0 0 6px; color: var(--ink); }
+        .notes-md-paragraph { margin: 0 0 8px; }
+        .notes-md-paragraph:last-child { margin-bottom: 0; }
+        .notes-md-list { margin: 0 0 8px; padding-left: 18px; }
+        .notes-md-list li { margin-bottom: 3px; }
         .notes-area:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
         .notes-area::placeholder { color: var(--muted); }
 
         .readonly-block { font-size: 13px; color: var(--ink-soft); background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 9px 10px; line-height: 1.5; margin-bottom: 16px; }
-
-        .note-log-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
-        .note-log-entry { background: var(--card); border: 1px solid var(--line); border-radius: 5px; padding: 8px 10px; }
-        .note-log-entry-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
-        .note-log-timestamp { font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; color: var(--muted); }
-        .note-log-delete { background: none; border: none; color: var(--line-strong); cursor: pointer; display: flex; padding: 2px; flex-shrink: 0; }
-        .note-log-delete:hover { color: var(--pr-high); }
-        .note-log-text { font-size: 13px; color: var(--ink); line-height: 1.45; margin: 0; white-space: pre-wrap; }
-        .note-log-add { display: flex; gap: 6px; align-items: flex-end; margin-bottom: 16px; }
-        .note-log-add-input { flex: 1; font-size: 13px; padding: 8px 9px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--card); color: var(--ink); min-height: 40px; resize: vertical; font-family: 'Inter', sans-serif; }
-        .note-log-add-input::placeholder { color: var(--muted); }
-        .note-log-add-btn { display: flex; align-items: center; gap: 5px; background: var(--paper); border: 1px solid var(--line-strong); border-radius: 4px; padding: 8px 12px; cursor: pointer; color: var(--ink-soft); font-size: 12.5px; white-space: nowrap; flex-shrink: 0; }
-        .note-log-add-btn:hover { color: var(--ink); }
         .readonly-cat-chip { font-size: 11.5px; padding: 4px 9px; border-radius: 20px; display: inline-flex; align-items: center; gap: 6px; }
         .readonly-checklist { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
         .readonly-checklist-item { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-soft); }
@@ -2068,13 +2123,16 @@ const signOut = async () => {
                 />
 
                 <label className="field-label">{t("fieldNotes")}</label>
-                <textarea
-                  className="notes-area"
-                  placeholder={t("notesPlaceholderNew")}
-                  value={newNotes}
-                  onChange={(e) => setNewNotes(e.target.value)}
-                  style={{ minHeight: 90 }}
-                />
+                <div className="notes-editor">
+                  {renderNotesToolbar(() => newNotesTextareaRef.current, newNotes, setNewNotes)}
+                  <textarea
+                    ref={newNotesTextareaRef}
+                    className="notes-area"
+                    placeholder={t("notesPlaceholderNew")}
+                    value={newNotes}
+                    onChange={(e) => setNewNotes(e.target.value)}
+                  />
+                </div>
 
                 <label className="field-label">{t("fieldChecklist")}</label>
                 {newChecklist.length > 0 && (
